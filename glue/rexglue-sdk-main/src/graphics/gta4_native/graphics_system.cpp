@@ -38033,7 +38033,20 @@ bool Gta4NativeGraphicsSystem::ClearGuestOutput(
         return presenter_written;
       },
       ui::GuestOutputProvenance{
-          .frame_rate_limit = rex::cvar::Query<uint32_t>("gta4_frame_limit"),
+          .frame_rate_limit = []() {
+            uint32_t limit = rex::cvar::Query<uint32_t>("gta4_frame_limit");
+            const bool finale = rex::cvar::IsFinaleButtonQueryActive();
+            static std::atomic<bool> was_finale{false};
+            if (was_finale.exchange(finale, std::memory_order_relaxed) != finale) {
+              REXLOG_INFO("gta4 frame limit: {}",
+                          finale ? "30 FPS while the finale asks for button taps"
+                                 : "back to the limit");
+            }
+            if (finale && (limit == 0 || limit > 30)) {
+              limit = 30;
+            }
+            return limit;
+          }(),
           .producer_backpressure = present.device != 0,
           .tv_session_id = present.diagnostic_tv_session_id,
           .title_present_id = present.diagnostic_present_id,

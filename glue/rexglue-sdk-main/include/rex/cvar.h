@@ -210,6 +210,10 @@ double Query<double>(std::string_view name);
 template <>
 std::string Query<std::string>(std::string_view name);
 
+// Cross-.so coordination for GTA IV's finale helicopter climb 30 FPS guard.
+void NoteFinaleButtonQueryActive();
+bool IsFinaleButtonQueryActive();
+
 std::vector<std::string> ListFlags();
 std::vector<std::string> ListFlagsByCategory(std::string_view category);
 std::vector<std::string> ListFlagsByLifecycle(Lifecycle lc);
