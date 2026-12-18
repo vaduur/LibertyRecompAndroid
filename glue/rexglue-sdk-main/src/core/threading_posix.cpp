@@ -179,22 +179,26 @@ void Sleep(std::chrono::microseconds duration) {
 // TODO(bwrsandman) Implement by allowing alert interrupts from IO operations
 thread_local bool alertable_state_ = false;
 bool DispatchCurrentThreadUserCallback();
-SleepResult AlertableSleep(std::chrono::microseconds duration) {
-  alertable_state_ = true;
-  auto deadline = std::chrono::steady_clock::now() + duration;
-  while (true) {
-    if (DispatchCurrentThreadUserCallback()) {
-      alertable_state_ = false;
-      return SleepResult::kAlerted;
-    }
-    auto now = std::chrono::steady_clock::now();
-    if (now >= deadline) {
-      alertable_state_ = false;
-      return SleepResult::kSuccess;
-    }
-    auto remaining = std::chrono::duration_cast<std::chrono::microseconds>(deadline - now);
-    Sleep(std::min(remaining, std::chrono::microseconds(1000)));
+
+struct ExternalWaiter {
+  std::mutex mutex;
+  std::condition_variable cond;
+  uint64_t generation = 0;
+};
+
+void WakeExternalWaiter(ExternalWaiter* waiter) {
+  std::lock_guard<std::mutex> lock(waiter->mutex);
+  ++waiter->generation;
+  waiter->cond.notify_all();
+}
+
+void SetCurrentThreadAlertWaiter(ExternalWaiter* waiter);
+
+std::chrono::steady_clock::time_point DeadlineAfter(std::chrono::milliseconds timeout) {
+  if (timeout == std::chrono::milliseconds::max()) {
+    return std::chrono::steady_clock::time_point::max();
   }
+  return std::chrono::steady_clock::now() + timeout;
 }
 
 TlsHandle AllocateTlsHandle() {
@@ -281,16 +285,34 @@ class PosixConditionBase {
       return std::make_pair(result, 0);
     }
 
-    // Every handle wakes this waiter on Signal, so the thread sleeps until a
-    // handle changes instead of polling (polling burned whole cores on
-    // Android: the audio worker alone spun ~40% of a big core here).
+    return WaitHandles(handles, wait_all, false, DeadlineAfter(timeout));
+  }
+
+  // Every handle (and, when alertable, the thread's user-callback queue) wakes
+  // this waiter on signal, so the thread sleeps until a handle or callback
+  // arrives instead of polling every 1 ms. Empty handles = alertable sleep.
+  static std::pair<WaitResult, size_t> WaitHandles(const std::vector<PosixConditionBase*>& handles,
+                                                   bool wait_all, bool alertable,
+                                                   std::chrono::steady_clock::time_point deadline) {
     ExternalWaiter waiter;
+    if (alertable) {
+      SetCurrentThreadAlertWaiter(&waiter);
+    }
+    struct AlertGuard {
+      bool active;
+      ~AlertGuard() {
+        if (active) {
+          SetCurrentThreadAlertWaiter(nullptr);
+        }
+      }
+    } alert_guard{alertable};
+
     for (auto* handle : handles) {
       std::lock_guard<std::mutex> lock(handle->mutex_);
       handle->external_waiters_.push_back(&waiter);
     }
     struct Unregister {
-      std::vector<PosixConditionBase*>& handles;
+      const std::vector<PosixConditionBase*>& handles;
       ExternalWaiter* waiter;
       ~Unregister() {
         for (auto* handle : handles) {
@@ -301,9 +323,7 @@ class PosixConditionBase {
       }
     } unregister{handles, &waiter};
 
-    const bool infinite = timeout == std::chrono::milliseconds::max();
-    const auto end_time = infinite ? std::chrono::steady_clock::time_point::max()
-                                   : std::chrono::steady_clock::now() + timeout;
+    const bool infinite = deadline == std::chrono::steady_clock::time_point::max();
 
     while (true) {
       uint64_t generation;
@@ -312,48 +332,60 @@ class PosixConditionBase {
         generation = waiter.generation;
       }
 
-      if (wait_all) {
-        // Acquire every handle atomically so the state cannot change between
-        // the check and the consumption.
-        std::vector<std::unique_lock<std::mutex>> locks;
-        locks.reserve(handles.size());
-        for (auto* handle : handles) {
-          locks.emplace_back(handle->mutex_, std::defer_lock);
-        }
-        if (locks.size() == 2) {
-          std::lock(locks[0], locks[1]);
-        } else {
-          // std::lock is variadic only; lock in address order instead.
-          std::vector<size_t> order(locks.size());
-          for (size_t i = 0; i < order.size(); ++i) order[i] = i;
-          std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-            return handles[a] < handles[b];
-          });
-          for (size_t index : order) {
-            locks[index].lock();
-          }
-        }
-        bool all_signaled = true;
-        for (auto* handle : handles) {
-          if (!handle->signaled()) {
-            all_signaled = false;
-            break;
-          }
-        }
-        if (all_signaled) {
+      if (alertable && DispatchCurrentThreadUserCallback()) {
+        return std::make_pair(WaitResult::kUserCallback, size_t(0));
+      }
+
+      if (!handles.empty()) {
+        if (wait_all) {
+          // Acquire every handle atomically so the state cannot change between
+          // the check and the consumption.
+          std::vector<std::unique_lock<std::mutex>> locks;
+          locks.reserve(handles.size());
           for (auto* handle : handles) {
-            handle->post_execution();
+            locks.emplace_back(handle->mutex_, std::defer_lock);
           }
-          return std::make_pair(WaitResult::kSuccess, size_t(0));
-        }
-      } else {
-        for (size_t i = 0; i < handles.size(); ++i) {
-          std::lock_guard<std::mutex> lock(handles[i]->mutex_);
-          if (handles[i]->signaled()) {
-            handles[i]->post_execution();
-            return std::make_pair(WaitResult::kSuccess, i);
+          if (locks.size() == 2) {
+            std::lock(locks[0], locks[1]);
+          } else if (locks.size() > 2) {
+            // std::lock is variadic only; lock in address order instead.
+            std::vector<size_t> order(locks.size());
+            for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+            std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+              return handles[a] < handles[b];
+            });
+            for (size_t index : order) {
+              locks[index].lock();
+            }
+          } else {
+            locks[0].lock();
+          }
+          bool all_signaled = true;
+          for (auto* handle : handles) {
+            if (!handle->signaled()) {
+              all_signaled = false;
+              break;
+            }
+          }
+          if (all_signaled) {
+            for (auto* handle : handles) {
+              handle->post_execution();
+            }
+            return std::make_pair(WaitResult::kSuccess, size_t(0));
+          }
+        } else {
+          for (size_t i = 0; i < handles.size(); ++i) {
+            std::lock_guard<std::mutex> lock(handles[i]->mutex_);
+            if (handles[i]->signaled()) {
+              handles[i]->post_execution();
+              return std::make_pair(WaitResult::kSuccess, i);
+            }
           }
         }
+      }
+
+      if (!infinite && std::chrono::steady_clock::now() >= deadline) {
+        return std::make_pair(WaitResult::kTimeout, size_t(0));
       }
 
       std::unique_lock<std::mutex> lock(waiter.mutex);
@@ -362,26 +394,18 @@ class PosixConditionBase {
       }
       if (infinite) {
         waiter.cond.wait(lock, [&] { return waiter.generation != generation; });
-      } else if (!waiter.cond.wait_until(lock, end_time,
-                                         [&] { return waiter.generation != generation; })) {
-        return std::make_pair<WaitResult, size_t>(WaitResult::kTimeout, 0);
+      } else {
+        waiter.cond.wait_until(lock, deadline,
+                               [&] { return waiter.generation != generation; });
       }
     }
   }
 
-  struct ExternalWaiter {
-    std::mutex mutex;
-    std::condition_variable cond;
-    uint64_t generation = 0;
-  };
-
-  // Callers hold mutex_. Wakes every WaitMultiple currently including this
-  // handle; lock order is always handle mutex_ then waiter mutex.
+  // Callers hold mutex_. Wakes every WaitMultiple/WaitHandles currently
+  // including this handle; lock order is always handle mutex_ then waiter mutex.
   void NotifyExternalWaiters() {
     for (ExternalWaiter* waiter : external_waiters_) {
-      std::lock_guard<std::mutex> lock(waiter->mutex);
-      ++waiter->generation;
-      waiter->cond.notify_all();
+      WakeExternalWaiter(waiter);
     }
   }
 
@@ -801,6 +825,9 @@ class PosixCondition<Thread> : public PosixConditionBase {
       std::unique_lock<std::mutex> lock(callback_mutex_);
       user_callbacks_.push_back(std::move(callback));
       has_pending_user_callbacks_.store(true, std::memory_order_release);
+      if (alert_waiter_) {
+        WakeExternalWaiter(alert_waiter_);
+      }
     }
 
     // If the callback is queued on the current thread, don't self-signal.
@@ -823,6 +850,11 @@ class PosixCondition<Thread> : public PosixConditionBase {
     if (result != 0) {
       REXSYS_WARN("QueueUserCallback: signal delivery failed ({})", result);
     }
+  }
+
+  void set_alert_waiter(ExternalWaiter* waiter) {
+    std::lock_guard<std::mutex> lock(callback_mutex_);
+    alert_waiter_ = waiter;
   }
 
   bool DispatchQueuedUserCallbacks() {
@@ -969,6 +1001,7 @@ class PosixCondition<Thread> : public PosixConditionBase {
   mutable std::condition_variable state_signal_;
   std::deque<std::function<void()>> user_callbacks_;
   std::atomic<bool> has_pending_user_callbacks_{false};
+  ExternalWaiter* alert_waiter_ = nullptr;  // Protected by callback_mutex_
 #if REX_PLATFORM_ANDROID
   // Name accessible via name() on Android before API 26 which added
   // pthread_getname_np.
@@ -994,9 +1027,16 @@ bool DispatchCurrentThreadUserCallback() {
   return current_thread_condition_ && current_thread_condition_->DispatchQueuedUserCallbacks();
 }
 
-namespace {
+void SetCurrentThreadAlertWaiter(ExternalWaiter* waiter) {
+  if (!current_thread_condition_) {
+    Thread::GetCurrentThread();
+  }
+  if (current_thread_condition_) {
+    current_thread_condition_->set_alert_waiter(waiter);
+  }
+}
 
-constexpr auto kAlertablePollSlice = std::chrono::milliseconds(1);
+namespace {
 
 class ScopedAlertableState {
  public:
@@ -1015,32 +1055,19 @@ class ScopedAlertableState {
   bool alertable_;
 };
 
-std::chrono::steady_clock::time_point ComputeAlertableDeadline(std::chrono::milliseconds timeout) {
-  if (timeout == std::chrono::milliseconds::max()) {
-    return std::chrono::steady_clock::time_point::max();
-  }
-  return std::chrono::steady_clock::now() + timeout;
-}
-
-bool HasAlertableTimeoutElapsed(std::chrono::steady_clock::time_point deadline) {
-  return deadline != std::chrono::steady_clock::time_point::max() &&
-         std::chrono::steady_clock::now() >= deadline;
-}
-
-std::chrono::milliseconds ComputeAlertableWaitTimeout(
-    std::chrono::steady_clock::time_point deadline) {
-  if (deadline == std::chrono::steady_clock::time_point::max()) {
-    return kAlertablePollSlice;
-  }
-  auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
-      deadline - std::chrono::steady_clock::now());
-  if (remaining <= std::chrono::milliseconds::zero()) {
-    return std::chrono::milliseconds::zero();
-  }
-  return std::min(remaining, kAlertablePollSlice);
+WaitResult AlertableWait(PosixConditionBase* condition, std::chrono::milliseconds timeout) {
+  ScopedAlertableState alertable_state_guard(true);
+  return PosixConditionBase::WaitHandles({condition}, false, true, DeadlineAfter(timeout)).first;
 }
 
 }  // namespace
+
+SleepResult AlertableSleep(std::chrono::microseconds duration) {
+  ScopedAlertableState alertable_state_guard(true);
+  auto result =
+      PosixConditionBase::WaitHandles({}, false, true, std::chrono::steady_clock::now() + duration);
+  return result.first == WaitResult::kUserCallback ? SleepResult::kAlerted : SleepResult::kSuccess;
+}
 
 // This wraps a condition object as our handle because posix has no single
 // native handle for higher level concurrency constructs such as semaphores
@@ -1088,27 +1115,11 @@ WaitResult Wait(WaitHandle* wait_handle, bool is_alertable, std::chrono::millise
   if (!is_alertable) {
     return posix_wait_handle->condition().Wait(timeout);
   }
-
-  ScopedAlertableState alertable_state_guard(true);
-  auto deadline = ComputeAlertableDeadline(timeout);
-
-  while (true) {
-    if (DispatchCurrentThreadUserCallback()) {
-      return WaitResult::kUserCallback;
-    }
-    if (HasAlertableTimeoutElapsed(deadline)) {
-      return WaitResult::kTimeout;
-    }
-    auto result = posix_wait_handle->condition().Wait(ComputeAlertableWaitTimeout(deadline));
-    if (result != WaitResult::kTimeout) {
-      return result;
-    }
-  }
+  return AlertableWait(&posix_wait_handle->condition(), timeout);
 }
 
 WaitResult SignalAndWait(WaitHandle* wait_handle_to_signal, WaitHandle* wait_handle_to_wait_on,
                          bool is_alertable, std::chrono::milliseconds timeout) {
-  auto result = WaitResult::kFailed;
   auto posix_wait_handle_to_signal = dynamic_cast<PosixWaitHandle*>(wait_handle_to_signal);
   auto posix_wait_handle_to_wait_on = dynamic_cast<PosixWaitHandle*>(wait_handle_to_wait_on);
   if (posix_wait_handle_to_signal == nullptr || posix_wait_handle_to_wait_on == nullptr) {
@@ -1121,21 +1132,7 @@ WaitResult SignalAndWait(WaitHandle* wait_handle_to_signal, WaitHandle* wait_han
   if (!is_alertable) {
     return posix_wait_handle_to_wait_on->condition().Wait(timeout);
   }
-
-  ScopedAlertableState alertable_state_guard(true);
-  auto deadline = ComputeAlertableDeadline(timeout);
-  while (true) {
-    if (DispatchCurrentThreadUserCallback()) {
-      return WaitResult::kUserCallback;
-    }
-    if (HasAlertableTimeoutElapsed(deadline)) {
-      return WaitResult::kTimeout;
-    }
-    result = posix_wait_handle_to_wait_on->condition().Wait(ComputeAlertableWaitTimeout(deadline));
-    if (result != WaitResult::kTimeout) {
-      return result;
-    }
-  }
+  return AlertableWait(&posix_wait_handle_to_wait_on->condition(), timeout);
 }
 
 std::pair<WaitResult, size_t> WaitMultiple(WaitHandle* wait_handles[], size_t wait_handle_count,
@@ -1155,20 +1152,7 @@ std::pair<WaitResult, size_t> WaitMultiple(WaitHandle* wait_handles[], size_t wa
   }
 
   ScopedAlertableState alertable_state_guard(true);
-  auto deadline = ComputeAlertableDeadline(timeout);
-  while (true) {
-    if (DispatchCurrentThreadUserCallback()) {
-      return std::make_pair(WaitResult::kUserCallback, 0);
-    }
-    if (HasAlertableTimeoutElapsed(deadline)) {
-      return std::make_pair(WaitResult::kTimeout, 0);
-    }
-    auto result = PosixConditionBase::WaitMultiple(std::vector<PosixConditionBase*>(conditions),
-                                                   wait_all, ComputeAlertableWaitTimeout(deadline));
-    if (result.first != WaitResult::kTimeout) {
-      return result;
-    }
-  }
+  return PosixConditionBase::WaitHandles(conditions, wait_all, true, DeadlineAfter(timeout));
 }
 
 class PosixEvent : public PosixConditionHandle<Event> {

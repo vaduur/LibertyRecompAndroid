@@ -234,7 +234,15 @@ X_STATUS GraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* function_dis
             MarkVblank();
             last_frame_time += interval_ticks;
           }
+#if REX_PLATFORM_WIN32
           rex::thread::Sleep(std::chrono::milliseconds(1));
+#else
+          // Sleep to the next vblank instead of polling every 1 ms.
+          uint64_t next_frame_time = last_frame_time + interval_ticks;
+          uint64_t ticks_left = next_frame_time > current_time ? next_frame_time - current_time : 0;
+          rex::thread::Sleep(std::chrono::microseconds(
+              std::max<uint64_t>(1000, ticks_left * 1'000'000 / guest_tick_frequency)));
+#endif
         }
         return 0;
       }));
