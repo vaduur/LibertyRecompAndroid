@@ -370,26 +370,25 @@ inline void ppc_trap(PPCContext& ctx, u8* base, u16 trap_type) {
 // Interrupt Locks
 //=============================================================================
 
-// Interrupt-disabled depth of the calling thread. The count under the global
-// lock is non-zero exactly when the caller holds the lock, so mfmsr reads this
-// instead of taking the lock: guest sections are a few instructions
-// (mfmsr/mtmsrd around lwarx/stwcx.), and the extra lock round trip doubled
-// their contention.
-inline thread_local i32 ppc_global_lock_depth_ = 0;
-
-#define REX_CHECK_GLOBAL_LOCK() (ppc_global_lock_depth_ ? u64{0} : u64{0x8000})
+// Interrupt-disabled depth of the calling thread (ctx.global_lock_depth, in
+// the guest thread's context rather than a thread_local).
+// The count under the global lock is non-zero exactly when the caller holds the
+// lock, so mfmsr reads this instead of taking the lock: guest sections are a
+// few instructions (mfmsr/mtmsrd around lwarx/stwcx.), and the extra lock round
+// trip doubled their contention.
+#define REX_CHECK_GLOBAL_LOCK() (ctx.global_lock_depth ? u64{0} : u64{0x8000})
 
 #define REX_ENTER_GLOBAL_LOCK()                          \
   do {                                                   \
     rex::thread::global_critical_region::LockSpinning(); \
-    ++ppc_global_lock_depth_;                            \
+    ++ctx.global_lock_depth;                             \
   } while (0)
 
-#define REX_LEAVE_GLOBAL_LOCK()                                                             \
-  do {                                                                                      \
-    assert(ppc_global_lock_depth_ >= 1 && "LeaveGlobalLock called without EnterGlobalLock"); \
-    --ppc_global_lock_depth_;                                                               \
-    rex::thread::global_critical_region::mutex().unlock();                                  \
+#define REX_LEAVE_GLOBAL_LOCK()                                                            \
+  do {                                                                                     \
+    assert(ctx.global_lock_depth >= 1 && "LeaveGlobalLock called without EnterGlobalLock"); \
+    --ctx.global_lock_depth;                                                               \
+    rex::thread::global_critical_region::mutex().unlock();                                 \
   } while (0)
 
 //=============================================================================

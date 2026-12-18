@@ -47,6 +47,14 @@ uint32_t get_page_count(uint32_t value, uint32_t page_size, uint32_t page_size_s
   return rex::round_up(value, page_size) >> page_size_shift;
 }
 
+static bool HostPageWritable(void* host_address) {
+  rex::memory::PageAccess access = rex::memory::PageAccess::kNoAccess;
+  size_t length = rex::memory::page_size();
+  rex::memory::QueryProtect(host_address, length, access);
+  return access == rex::memory::PageAccess::kReadWrite ||
+         access == rex::memory::PageAccess::kExecuteReadWrite;
+}
+
 /**
  * Memory map:
  * 0x00000000 - 0x3FFFFFFF (1024mb) - virtual 4k pages
@@ -539,6 +547,13 @@ bool Memory::AccessViolationCallback(std::unique_lock<std::recursive_mutex> glob
   auto physical_heap = static_cast<PhysicalHeap*>(heap);
   if (physical_heap->TriggerCallbacks(std::move(global_lock_locked_once), virtual_address, 1,
                                       is_write, false)) {
+    return true;
+  }
+
+  // No watch covers the page. A write that lost the race to clear the watch finds the host page
+  // writable again (on POSIX the fault handler no longer rechecks writes before calling here):
+  // retry it without the stale-protection recovery and its warning.
+  if (is_write && HostPageWritable(host_address)) {
     return true;
   }
 

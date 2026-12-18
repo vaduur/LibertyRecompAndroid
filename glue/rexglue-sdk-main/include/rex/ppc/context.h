@@ -306,6 +306,13 @@ struct alignas(0x40) PPCContext {
    */
   uint32_t last_indirect_target = 0;
 
+  /**
+   * Interrupt-disabled depth of this guest thread (its global critical region
+   * nesting): mfmsr reads it, mtmsrd counts it. Stored in the guest thread's
+   * context rather than a thread_local to avoid TLS lookups per interlocked op.
+   */
+  int32_t global_lock_depth = 0;
+
   PPCRegister f0;
   PPCRegister f1;
   PPCRegister f2;

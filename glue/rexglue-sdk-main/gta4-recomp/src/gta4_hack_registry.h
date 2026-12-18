@@ -70,6 +70,7 @@ inline constexpr auto kRegistry = std::to_array<Entry>({
     {"gta4_native_lazy_constant_hash", Kind::kShortcut, "false", "constants hashed only where uploaded"},
     {"gta4_native_buffer_validation_per_frame", Kind::kShortcut, "false", "buffer shadow checked once per frame"},
     {"gta4_native_recheck_vertex_textures", Kind::kGuard, "", "vertex-shader textures re-read every frame"},
+    {"gta4_native_texture_watch", Kind::kGuard, "", "cached textures re-read when guest memory changes in place"},
     {"gta4_native_stamped_protection", Kind::kShortcut, "false", "texture protection once per frame"},
     {"gta4_native_assembled_frame_scans", Kind::kShortcut, "false", "frame scans taken from the worker's assembly"},
     {"gta4_native_assembly_constant_bound", Kind::kShortcut, "false", "constant arena sized during assembly"},

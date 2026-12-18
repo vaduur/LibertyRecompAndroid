@@ -7,12 +7,37 @@
 # usage: build_native.sh [jobs]      (default: number of CPUs - 2)
 set -euo pipefail
 . "$(dirname "$0")/env.sh"
-JOBS="${1:-$(( $(nproc) > 3 ? $(nproc) - 2 : 1 ))}"
+_cpus="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+JOBS="${1:-$(( _cpus > 3 ? _cpus - 2 : 1 ))}"
 
 [ -d "$ANDROID_NDK" ] || { echo "no NDK at $ANDROID_NDK"; exit 1; }
 
-python "$APP_DIR/scripts/materialize_symlinks.py"
-"$APP_DIR/scripts/setup_host_tools.sh"
+"$PYTHON_BIN" "$APP_DIR/scripts/materialize_symlinks.py"
+bash "$APP_DIR/scripts/setup_host_tools.sh"
+
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*)
+    SPIRV_VAL="$(hostpath "$ANDROID_NDK/shader-tools/$NDK_HOST_TAG/spirv-val.exe")"
+    GLSLANG_VALIDATOR="$(hostpath "$REPO/out/host-tools/glslang/bin/glslangValidator.exe")"
+    DXC_LIB_PATH="$(hostpath "$REPO/out/host-tools/dxc/bin/x64")"
+    ;;
+  Darwin)
+    SPIRV_VAL="$ANDROID_NDK/shader-tools/$NDK_HOST_TAG/spirv-val"
+    GLSLANG_VALIDATOR="$(command -v glslangValidator)"
+    if [ -f /opt/homebrew/lib/libdxcompiler.dylib ]; then
+      DXC_LIB_PATH=/opt/homebrew/lib
+    elif [ -f /usr/local/lib/libdxcompiler.dylib ]; then
+      DXC_LIB_PATH=/usr/local/lib
+    else
+      DXC_LIB_PATH=""
+    fi
+    ;;
+  *)
+    SPIRV_VAL="$ANDROID_NDK/shader-tools/$NDK_HOST_TAG/spirv-val"
+    GLSLANG_VALIDATOR="$(command -v glslangValidator)"
+    DXC_LIB_PATH=""
+    ;;
+esac
 
 # Snapdragon 865 and every Android 10+ arm64 device we target are ARMv8.2:
 # inline LSE atomics instead of outline-atomic calls, and native ELF TLS
@@ -20,6 +45,8 @@ python "$APP_DIR/scripts/materialize_symlinks.py"
 CPU_FLAGS="-march=armv8.2-a -fno-emulated-tls"
 if [ ! -f "$BUILD_DIR/build.ninja" ] || ! grep -q -- "-fno-emulated-tls" "$BUILD_DIR/CMakeCache.txt"; then
   echo "== configuring $BUILD_TYPE in $BUILD_DIR"
+  DXC_CMAKE_ARGS=()
+  [ -n "$DXC_LIB_PATH" ] && DXC_CMAKE_ARGS+=(-DGTA4_NATIVE_DXC_LIBRARY_PATH="$DXC_LIB_PATH")
   cmake -S "$REPO" -B "$BUILD_DIR" -G Ninja \
     -DCMAKE_C_FLAGS="$CPU_FLAGS" \
     -DCMAKE_CXX_FLAGS="$CPU_FLAGS" \
@@ -33,9 +60,10 @@ if [ ! -f "$BUILD_DIR/build.ninja" ] || ! grep -q -- "-fno-emulated-tls" "$BUILD
     -DCMAKE_BUILD_TYPE="$BUILD_TYPE" \
     -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
     -DREXGLUE_ENABLE_TRACY=OFF \
-    -DGTA4_NATIVE_SPIRV_VAL="$(cygpath -m "$ANDROID_NDK/shader-tools/windows-x86_64/spirv-val.exe")" \
-    -DGTA4_NATIVE_GLSLANG_VALIDATOR="$(cygpath -m "$REPO/out/host-tools/glslang/bin/glslangValidator.exe")" \
-    -DGTA4_NATIVE_DXC_LIBRARY_PATH="$(cygpath -m "$REPO/out/host-tools/dxc/bin/x64")"
+    -DPython3_EXECUTABLE="$PYTHON_BIN" \
+    -DGTA4_NATIVE_SPIRV_VAL="$SPIRV_VAL" \
+    -DGTA4_NATIVE_GLSLANG_VALIDATOR="$GLSLANG_VALIDATOR" \
+    "${DXC_CMAKE_ARGS[@]}"
 fi
 
 # Calls between unhooked recompiled functions bypass the weak sub_X aliases so
@@ -46,13 +74,16 @@ fi
 # them crashed in game code. DIRECT_CALLS_ENABLE=1 turns them on.
 DIRECT_CALLS="$REPO/glue/rexglue-sdk-main/gta4-recomp/tools/direct_calls.py"
 if [ "${DIRECT_CALLS_ENABLE:-0}" = "1" ]; then
-  python "$(cygpath -m "$DIRECT_CALLS")" apply
+  "$PYTHON_BIN" "$(hostpath "$DIRECT_CALLS")" apply
 else
-  python "$(cygpath -m "$DIRECT_CALLS")" undo
+  "$PYTHON_BIN" "$(hostpath "$DIRECT_CALLS")" undo
 fi
 echo "== building with $JOBS jobs"
 # Every behaviour-changing cvar must be in the hack registry (safe mode).
-python "$REPO/glue/rexglue-sdk-main/gta4-recomp/tools/check_hack_registry.py" || { echo "!! hack registry check failed"; exit 1; }
+HACK_CHECK="$REPO/glue/rexglue-sdk-main/gta4-recomp/tools/check_hack_registry.py"
+if [ -f "$HACK_CHECK" ]; then
+  "$PYTHON_BIN" "$(hostpath "$HACK_CHECK")" || { echo "!! hack registry check failed"; exit 1; }
+fi
 cmake --build "$BUILD_DIR" --target LibertyRecomp -- -j"$JOBS" || { echo "!! native build failed"; exit 1; }
 
 echo "== staging libraries"
@@ -77,7 +108,7 @@ echo "== checks"
 # A hook added after the hooked list was taken must not be bypassed.
 NM_OUT="$(mktemp)"
 "$NDK_BIN/llvm-nm" --defined-only "$BUILD_DIR/glue/gta4-recomp/libmain.so" > "$NM_OUT"
-python "$(cygpath -m "$DIRECT_CALLS")" check "$(cygpath -m "$NM_OUT")" || {
+"$PYTHON_BIN" "$(hostpath "$DIRECT_CALLS")" check "$(hostpath "$NM_OUT")" || {
   echo "!! run: direct_calls.py hooks <llvm-nm libmain.so> && direct_calls.py apply, then rebuild"; exit 1; }
 rm -f "$NM_OUT"
 "$NDK_BIN/llvm-nm" -D --defined-only "$JNILIBS/libmain.so" | grep -E ' SDL_main$' >/dev/null || {

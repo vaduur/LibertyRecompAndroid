@@ -10,6 +10,7 @@
 #include <atomic>
 #include <cctype>
 #include <charconv>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
@@ -36,6 +37,10 @@ std::mutex g_mutex;
 // Set once cvar::Init has parsed the command line; later registrations are
 // from runtime-loaded modules and drain pending values.
 std::atomic<bool> g_init_done = false;
+
+// Steady-clock timestamp (ns since epoch) of the last finale button query
+// (0: none yet). Held in librexruntime.so so libmain and GPU plugins share it.
+std::atomic<int64_t> g_finale_button_query_ns{0};
 
 // Recursive: FlagRegistrar chain methods re-enter; change callbacks invoked
 // from SetFlagByName must not mutate the registry.
@@ -707,5 +712,21 @@ void ResetAllForTesting() {
 }
 
 }  // namespace testing
+
+void NoteFinaleButtonQueryActive() {
+  const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                             std::chrono::steady_clock::now().time_since_epoch())
+                             .count();
+  g_finale_button_query_ns.store(now_ns, std::memory_order_relaxed);
+}
+
+bool IsFinaleButtonQueryActive() {
+  const int64_t asked_ns = g_finale_button_query_ns.load(std::memory_order_relaxed);
+  if (!asked_ns) return false;
+  const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                             std::chrono::steady_clock::now().time_since_epoch())
+                             .count();
+  return now_ns >= asked_ns && (now_ns - asked_ns) < 1500000000LL;
+}
 
 }  // namespace rex::cvar

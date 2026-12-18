@@ -36,15 +36,29 @@ android {
 
     sourceSets["main"].java.srcDirs("src/main/java", sdlJavaDir)
 
+    val localKeystore = rootProject.file("liberty-local.keystore")
+    signingConfigs {
+        if (localKeystore.exists()) {
+            create("local") {
+                storeFile     = localKeystore
+                storePassword = System.getenv("LIBERTY_KEYSTORE_PASSWORD") ?: "libertyrecomp"
+                keyAlias      = System.getenv("LIBERTY_KEY_ALIAS") ?: "liberty"
+                keyPassword   = System.getenv("LIBERTY_KEY_PASSWORD") ?: "libertyrecomp"
+            }
+        }
+    }
+    val localSigningConfig = signingConfigs.findByName("local") ?: signingConfigs.getByName("debug")
+
     buildTypes {
         debug {
             isDebuggable    = true
             isJniDebuggable = true
             isMinifyEnabled = false
+            signingConfig   = localSigningConfig
         }
         release {
             isMinifyEnabled = false
-            signingConfig   = signingConfigs.getByName("debug")
+            signingConfig   = localSigningConfig
         }
     }
 

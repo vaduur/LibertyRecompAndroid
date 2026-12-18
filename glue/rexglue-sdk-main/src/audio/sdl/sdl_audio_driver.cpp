@@ -93,6 +93,17 @@ bool SDLAudioDriver::Initialize() {
   }
   sdl_initialized_ = true;
 
+  // Pre-allocate frame buffers and initialize report timer before opening the
+  // stream so SubmitFrame avoids heap allocations on the Audio Worker thread
+  // and SDLCallback sees initialized state from its first invocation.
+  {
+    std::unique_lock<std::mutex> guard(frames_mutex_);
+    for (uint32_t i = 0; i < 32; ++i) {
+      frames_unused_.push(new float[frame_samples_]);
+    }
+    next_underrun_report_ = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  }
+
   SDL_AudioSpec desired_spec = {};
   SDL_AudioSpec obtained_spec = {};
   SDL_AudioSpec preferred_spec = {};
@@ -190,16 +201,17 @@ void SDLAudioDriver::SubmitFrame(uint32_t frame_ptr) {
   std::memcpy(output_frame, input_frame, frame_samples_ * sizeof(float));
 
   static uint32_t sdl_submit_count = 0;
-  if (sdl_submit_count < 10) {
-    REXAPU_DEBUG("SDLAudioDriver::SubmitFrame: frame_ptr={:08X} queued_count={}", frame_ptr,
-                 frames_queued_.size() + 1);
-    sdl_submit_count++;
-  }
-
+  size_t queued_count = 0;
   {
     std::unique_lock<std::mutex> guard(frames_mutex_);
     frames_queued_.push(output_frame);
-    PROFILE_BUFFER_QUEUE_DEPTH(static_cast<int64_t>(frames_queued_.size()));
+    queued_count = frames_queued_.size();
+    PROFILE_BUFFER_QUEUE_DEPTH(static_cast<int64_t>(queued_count));
+  }
+  if (sdl_submit_count < 10) {
+    REXAPU_DEBUG("SDLAudioDriver::SubmitFrame: frame_ptr={:08X} queued_count={}", frame_ptr,
+                 queued_count);
+    sdl_submit_count++;
   }
 }
 
@@ -288,25 +300,47 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
   // Gaps (no guest frame ready, silence played) counted and logged every
   // 10 s with the queue depth, so stutter reports can tell a starved guest
   // producer from an output-side problem.
-  static uint32_t silent_fills = 0;
-  static uint32_t filled = 0;
-  static auto next_report = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  // Keep frames_mutex_ scoped strictly to queue/pool pointer transfers so
+  // conversion, SDL_PutAudioStreamData, and semaphore release never contend
+  // with SubmitFrame on the elevated-priority Audio Worker thread.
   while (additional_amount > 0) {
-    static uint32_t sdl_callback_count = 0;
-    std::unique_lock<std::mutex> guard(driver->frames_mutex_);
-    if (const auto now = std::chrono::steady_clock::now(); now >= next_report) {
-      if (silent_fills) {
-        REXAPU_WARN("audio: {} of {} blocks were silence (no guest frame ready), {} queued",
-                    silent_fills, silent_fills + filled, driver->frames_queued_.size());
+    float* buffer = nullptr;
+    uint32_t report_silent = 0;
+    uint32_t report_total = 0;
+    size_t report_queued = 0;
+    bool should_report = false;
+    bool log_silence_debug = false;
+    {
+      std::unique_lock<std::mutex> guard(driver->frames_mutex_);
+      if (const auto now = std::chrono::steady_clock::now(); now >= driver->next_underrun_report_) {
+        if (driver->silent_fills_) {
+          should_report = true;
+          report_silent = driver->silent_fills_;
+          report_total = driver->silent_fills_ + driver->filled_blocks_;
+          report_queued = driver->frames_queued_.size();
+        }
+        driver->silent_fills_ = driver->filled_blocks_ = 0;
+        driver->next_underrun_report_ = now + std::chrono::seconds(10);
       }
-      silent_fills = filled = 0;
-      next_report = now + std::chrono::seconds(10);
+      if (driver->frames_queued_.empty()) {
+        ++driver->silent_fills_;
+        if (driver->callback_silence_log_count_ < 10) {
+          log_silence_debug = true;
+          driver->callback_silence_log_count_++;
+        }
+      } else {
+        ++driver->filled_blocks_;
+        buffer = driver->frames_queued_.front();
+        driver->frames_queued_.pop();
+      }
     }
-    if (driver->frames_queued_.empty()) {
-      ++silent_fills;
-      if (sdl_callback_count < 10) {
+    if (should_report) {
+      REXAPU_WARN("audio: {} of {} blocks were silence (no guest frame ready), {} queued",
+                  report_silent, report_total, report_queued);
+    }
+    if (!buffer) {
+      if (log_silence_debug) {
         REXAPU_DEBUG("SDLCallback: no frames queued (silence)");
-        sdl_callback_count++;
       }
       std::memset(data, 0, len);
       if (!SDL_PutAudioStreamData(stream, data, len)) {
@@ -315,9 +349,6 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
       }
       additional_amount -= len;
     } else {
-      ++filled;
-      auto buffer = driver->frames_queued_.front();
-      driver->frames_queued_.pop();
       if (REXCVAR_GET(audio_mute)) {
         std::memset(data, 0, len);
       } else {
@@ -333,12 +364,15 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
             break;
         }
       }
-      if (!SDL_PutAudioStreamData(stream, data, len)) {
-        REXAPU_ERROR("SDL_PutAudioStreamData() failed: {}", SDL_GetError());
+      const bool put_ok = SDL_PutAudioStreamData(stream, data, len);
+      {
+        std::unique_lock<std::mutex> guard(driver->frames_mutex_);
         driver->frames_unused_.push(buffer);
+      }
+      if (!put_ok) {
+        REXAPU_ERROR("SDL_PutAudioStreamData() failed: {}", SDL_GetError());
         break;
       }
-      driver->frames_unused_.push(buffer);
 
       auto ret = driver->semaphore_->Release(1, nullptr);
       assert_true(ret);

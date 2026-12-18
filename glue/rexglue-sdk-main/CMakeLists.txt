@@ -128,6 +128,15 @@ if(NOT WIN32)
     else()
         add_compile_options(-mcmodel=small)
     endif()
+    # Bind calls between non-weak functions inside each shared library directly
+    # instead of going through its PLT (librexruntime.so / librexgpu-*.so), while
+    # keeping weak inline/template functions interposable across DSOs.
+    include(CheckLinkerFlag)
+    check_linker_flag(CXX "-Wl,-Bsymbolic-non-weak-functions" REX_LINKER_BSYMBOLIC_NON_WEAK)
+    if(REX_LINKER_BSYMBOLIC_NON_WEAK AND NOT APPLE)
+        add_link_options(
+            $<$<STREQUAL:$<TARGET_PROPERTY:TYPE>,SHARED_LIBRARY>:-Wl,-Bsymbolic-non-weak-functions>)
+    endif()
     # Position-independent code for all targets
     set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 endif()
