@@ -2221,6 +2221,33 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
   std::unordered_map<uint32_t, uint32_t> vector_font_ids_;
   NativeVirtualResourceRegistry virtual_resource_registry_;
   uint64_t next_texture_generation_ = 1;
+  // Streamed textures can land where a freed one was, with the same header
+  // and fetch and no unlock or release, so the cache kept the old image
+  // (map/radar tiles, clothes). A background thread samples each cached
+  // texture's memory and hands back the ones that changed.
+  struct WatchedTexture {
+    std::weak_ptr<const NativeTextureResource> resource;
+    uint32_t handle = 0, address = 0, size = 0;
+    uint64_t generation = 0, probe = 0;
+  };
+  struct ChangedTexture {
+    uint32_t handle = 0;
+    uint64_t generation = 0;
+    auto operator<=>(const ChangedTexture&) const = default;
+  };
+  void WatchTexture(const std::shared_ptr<const NativeTextureResource>& resource);
+  void TextureWatchMain();
+  void TakeChangedTextures();  // producer
+  void StopTextureWatch();
+  uint64_t ProbeGuestTexture(uint32_t address, uint32_t size) const;
+  std::mutex texture_watch_mutex_;
+  std::condition_variable texture_watch_condition_;
+  std::vector<WatchedTexture> texture_watch_added_;
+  std::vector<ChangedTexture> texture_watch_changed_;
+  std::atomic<bool> texture_watch_changed_pending_{false};
+  bool texture_watch_stop_ = false;
+  std::thread texture_watch_thread_;
+  std::atomic<uint64_t> texture_watch_changes_{0};
   std::mutex command_capture_mutex_;
   // State commands absorbed since the last queued command (command_capture_mutex_).
   std::vector<uint8_t> producer_pending_state_;
